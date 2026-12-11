@@ -14,6 +14,11 @@
 - 支持断点续跑（跳过已存在文件）与导出统计
 - 提供可选 CLI：`wxemoticon`
 
+> **同作者的其他微信工具**：[wxkit](https://github.com/liusheng22/wxkit) —— 微信 4.x
+> 本地数据引擎 CLI（纯 Rust 单文件）：离线读取/导出聊天记录、联系人、公众号文章
+> 归档，磁盘占用盘点与可回滚清理，内置 MCP 服务器（Claude / Codex 可直接调用）。
+> 表情包之外，聊天记录和磁盘空间的问题它也管。
+
 ## Windows CLI
 
 已适配 Windows 微信 4.x（自动检测微信程序：运行中的进程 → 注册表 App Paths → Program Files 常规位置；默认数据目录 `%USERPROFILE%\xwechat_files`）。

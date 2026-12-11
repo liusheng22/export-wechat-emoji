@@ -9,10 +9,10 @@ mod wechat_data_bookmark;
 #[cfg(any(target_os = "windows", test))]
 #[path = "../../cli/src/wechat_db.rs"]
 mod wechat_db;
-#[cfg(all(target_os = "windows", not(test)))]
+#[cfg(target_os = "windows")]
 #[path = "../../cli/src/keyscan.rs"]
 mod keyscan;
-#[cfg(all(target_os = "windows", not(test)))]
+#[cfg(target_os = "windows")]
 #[path = "../../cli/src/windows.rs"]
 mod windows_cli;
 mod windows_favorites;
@@ -1449,7 +1449,7 @@ pub(crate) fn build_emoticon_catalog_v4(
     wxid_dir: String,
     db_key: String,
 ) -> Result<EmoticonCatalogResult, String> {
-    #[cfg(all(target_os = "windows", not(test)))]
+    #[cfg(target_os = "windows")]
     {
         let normalized_wxid = wxid_dir.trim().to_string();
         if normalized_wxid.is_empty() {
@@ -1497,7 +1497,17 @@ pub(crate) fn build_emoticon_catalog_v4(
         })
     }
 
-    #[cfg(not(all(target_os = "windows", not(test))))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let normalized_wxid = wxid_dir.trim().to_string();
+        if normalized_wxid.is_empty() {
+            return Err("wxid_dir is required".to_string());
+        }
+        let _ = (normalized_wxid, db_key);
+        return Err("build_emoticon_catalog_v4 is only supported on macOS or Windows".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
     {
         let normalized_wxid = wxid_dir.trim().to_string();
         if normalized_wxid.is_empty() {
@@ -2048,7 +2058,7 @@ fn file_mtime_ms(path: String) -> Result<Option<i64>, String> {
 
 #[tauri::command]
 fn check_wechat_running(wechat_app_path: Option<String>) -> Result<WeChatRunningCheck, String> {
-    #[cfg(all(target_os = "windows", not(test)))]
+    #[cfg(target_os = "windows")]
     {
         let running = windows_cli::wechat_is_running();
         let _ = wechat_app_path;
@@ -2058,7 +2068,7 @@ fn check_wechat_running(wechat_app_path: Option<String>) -> Result<WeChatRunning
         });
     }
 
-    #[cfg(not(all(target_os = "windows", not(test))))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = wechat_app_path;
         return Ok(WeChatRunningCheck {
@@ -2140,18 +2150,18 @@ fn auto_dump_emoticon_urls_v4_blocking(
     allow_key_dump: bool,
     data_root: Option<String>,
 ) -> Result<AutoDumpUrlsResult, String> {
-    #[cfg(all(target_os = "windows", not(test)))]
+    #[cfg(target_os = "windows")]
     {
         return auto_dump_emoticon_urls_windows(app, wechat_app_path, wxid_dir, allow_key_dump, data_root);
     }
-    #[cfg(not(all(target_os = "windows", not(test))))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (app, wechat_app_path, wxid_dir, allow_key_dump, data_root);
         Err("auto dump is only supported on macOS or Windows".to_string())
     }
 }
 
-#[cfg(all(target_os = "windows", not(test)))]
+#[cfg(target_os = "windows")]
 fn auto_dump_emoticon_urls_windows(
     app: tauri::AppHandle,
     wechat_app_path: Option<String>,
@@ -2331,12 +2341,12 @@ fn auto_dump_emoticon_urls_windows(
     })
 }
 
-#[cfg(all(target_os = "windows", not(test)))]
+#[cfg(target_os = "windows")]
 fn windows_db_decrypt(emoticon_db: &Path, key: &str) -> Result<Vec<u8>, String> {
     wechat_db::decrypt_db_file_v4(emoticon_db, key).map_err(|e| e.to_string())
 }
 
-#[cfg(all(target_os = "windows", not(test)))]
+#[cfg(target_os = "windows")]
 fn decrypt_emoticon_db_ok(emoticon_db: &Path, key: &str) -> bool {
     windows_db_decrypt(emoticon_db, key).is_ok()
 }

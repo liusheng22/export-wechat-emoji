@@ -27,7 +27,7 @@ const WECHAT_V4_IGNORED_DIRS = new Set([
 
 export type EmojiTarget =
   | { kind: 'legacy'; versionDir: string; userDir: string }
-  | { kind: 'v4'; wxidDir: string }
+  | { kind: 'v4'; wxidDir: string; identity?: string }
 
 export function rawAccountIdOfTarget(target: EmojiTargetMeta): string {
   return target.kind === 'v4' ? target.wxidDir : target.userDir
@@ -37,7 +37,9 @@ export function encodeEmojiTarget(target: EmojiTarget): string {
   if (target.kind === 'legacy') {
     return `legacy|${target.versionDir}|${target.userDir}`
   }
-  return `v4|${target.wxidDir}`
+  return target.identity
+    ? `v4|${target.wxidDir}|${encodeURIComponent(target.identity)}`
+    : `v4|${target.wxidDir}`
 }
 
 export function parseEmojiTarget(value: string): EmojiTarget | null {
@@ -50,6 +52,13 @@ export function parseEmojiTarget(value: string): EmojiTarget | null {
   }
   if (parts[0] === 'v4' && parts.length === 2) {
     return { kind: 'v4', wxidDir: parts[1] }
+  }
+  if (parts[0] === 'v4' && parts.length === 3) {
+    try {
+      return { kind: 'v4', wxidDir: parts[1], identity: decodeURIComponent(parts[2]) }
+    } catch {
+      return null
+    }
   }
   return null
 }

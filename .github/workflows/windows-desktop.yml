@@ -1,0 +1,97 @@
+name: Windows desktop
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-desktop.yml'
+      - '.github/workflows/release.yml'
+      - 'cli/src/wechat_db.rs'
+      - 'src-tauri/**'
+      - 'src/**'
+      - 'index.html'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'public/**'
+      - 'tsconfig*.json'
+      - 'vite.config.ts'
+      - 'vitest.config.ts'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:gui
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+      - run: pnpm tauri build --ci --target x86_64-pc-windows-msvc
+
+      - name: Collect the x64 installer
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem -Path src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter '*-setup.exe' -File)
+          if ($installers.Count -ne 1) {
+            throw "Expected one NSIS installer, found $($installers.Count)."
+          }
+          Copy-Item -LiteralPath $installers[0].FullName -Destination wxemoticon-app-windows-x64-setup.exe
+
+      - name: Install and start the packaged app
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $setup = Start-Process -FilePath (Resolve-Path './wxemoticon-app-windows-x64-setup.exe').Path -ArgumentList '/S' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) {
+            throw "NSIS installer exited with code $($setup.ExitCode)."
+          }
+
+          $product = (Get-Content -Raw -Encoding utf8 src-tauri/tauri.conf.json | ConvertFrom-Json).package.productName
+          $installed = Join-Path $env:LOCALAPPDATA "$product/$product.exe"
+          $built = Join-Path 'src-tauri/target/x86_64-pc-windows-msvc/release' "$product.exe"
+          if ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath $built).Hash) {
+            throw 'The installed executable differs from the build output.'
+          }
+
+          $app = Start-Process -FilePath $installed -PassThru
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(45)
+            do {
+              $app.Refresh()
+              if ($app.HasExited) {
+                throw "The installed app exited with code $($app.ExitCode) before opening its window."
+              }
+              if ($app.MainWindowHandle -ne 0 -and $app.MainWindowTitle -eq $product) {
+                break
+              }
+              Start-Sleep -Milliseconds 500
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if ($app.MainWindowHandle -eq 0 -or $app.MainWindowTitle -ne $product) {
+              throw 'The installed app did not open its main window.'
+            }
+            if ($app.WaitForExit(3000)) {
+              throw "The installed app exited with code $($app.ExitCode) after opening its window."
+            }
+          } finally {
+            if (-not $app.HasExited) {
+              Stop-Process -InputObject $app
+            }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wxemoticon-app-windows-x64
+          path: wxemoticon-app-windows-x64-setup.exe
+          if-no-files-found: error

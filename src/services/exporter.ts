@@ -5,9 +5,18 @@ import {
   exists,
   BaseDirectory
 } from '@tauri-apps/api/fs'
-import { join } from '@tauri-apps/api/path'
+import { downloadDir, join } from '@tauri-apps/api/path'
 import { Command } from '@tauri-apps/api/shell'
+import { invoke } from '@tauri-apps/api/tauri'
 import { getUrlParam } from '../utils/url'
+import { isWindowsDesktop } from './windows-favorites'
+
+export async function openSystemTarget(target: string) {
+  if (isWindowsDesktop()) {
+    return invoke<void>('open_windows_target', { path: target })
+  }
+  await new Command('open-dir', [target]).execute()
+}
 
 export async function ensureExportRootDir(customEmotionsDirName: string) {
   await createDir(customEmotionsDirName, {
@@ -174,8 +183,7 @@ export async function openExportDir(
   downloadDirPath: string,
   customEmotionsDirName: string
 ) {
-  const path = customEmotionsDirName
-    ? await join(downloadDirPath, customEmotionsDirName)
-    : downloadDirPath
-  await new Command('open-dir', [path]).execute()
+  const base = downloadDirPath || (await downloadDir())
+  const path = customEmotionsDirName ? await join(base, customEmotionsDirName) : base
+  await openSystemTarget(path)
 }

@@ -58,9 +58,6 @@ jobs:
       - name: build key dumper dylib (for app auto-dump)
         run: bash tools/wechat-key-dumper/build.sh
 
-      - name: build helper binaries (for tauri bundler)
-        run: cargo build --manifest-path src-tauri/Cargo.toml --release --target ${{ matrix.tauri_target }} --bins --features dev-tools
-
       - name: install frontend dependencies
         run: pnpm install --frozen-lockfile
         id: install_frontend_dependencies
@@ -84,6 +81,7 @@ jobs:
 
           - macOS App（Apple Silicon）：wxemoticon-app-macos-arm64.dmg
           - macOS App（Intel）：wxemoticon-app-macos-x64.dmg
+          - Windows App（x64）：wxemoticon-app-windows-x64-setup.exe
           - CLI：wxemoticon（aarch64 / x86_64）
           - Windows CLI：wxemoticon-x86_64-windows.zip
           - 安装脚本：install-wxemoticon.sh / install-wxemoticon.cmd
@@ -263,3 +261,25 @@ jobs:
             wxemoticon-SHA256SUMS-windows.txt \
             scripts/install-wxemoticon.cmd \
             --clobber
+
+  build-desktop-windows:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows-desktop.yml
+
+  publish-desktop-windows:
+    needs: [build-desktop-windows, publish-tauri]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wxemoticon-app-windows-x64
+      - name: Upload Windows desktop installer
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "$GITHUB_REF_NAME" wxemoticon-app-windows-x64-setup.exe \
+            --repo "$GITHUB_REPOSITORY" --clobber

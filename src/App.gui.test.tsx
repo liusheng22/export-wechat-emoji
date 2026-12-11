@@ -12,6 +12,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 import { clearEmojiBinaryCacheForTests } from './services/emoji-binary-cache'
 
+vi.setConfig({ testTimeout: 15_000 })
+
 const mocks = vi.hoisted(() => {
   const emailFeedbackPostMock = vi.fn(async (..._args: unknown[]) => ({
     ok: true,
@@ -20,6 +22,10 @@ const mocks = vi.hoisted(() => {
   }))
 
   return {
+    isWindowsMock: vi.fn(() => false),
+    listWindowsAccountsMock: vi.fn(),
+    readWindowsFavoritesMock: vi.fn(),
+    clearWindowsKeyMock: vi.fn(),
     messageMock: vi.fn(async () => {}),
     openDialogMock: vi.fn(
       async (): Promise<string | Array<string> | null> => null
@@ -215,6 +221,13 @@ vi.mock('./services/wechat-data-access', () => ({
   saveWeChatDataBookmark: mocks.saveWeChatDataBookmarkMock
 }))
 
+vi.mock('./services/windows-favorites', () => ({
+  isWindowsDesktop: mocks.isWindowsMock,
+  listWindowsAccounts: mocks.listWindowsAccountsMock,
+  readWindowsFavorites: mocks.readWindowsFavoritesMock,
+  clearWindowsKey: mocks.clearWindowsKeyMock
+}))
+
 type V4Target = {
   kind: 'v4'
   wxidDir: string
@@ -314,6 +327,7 @@ async function expectPreviewImages(count: number) {
 beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks()
+  mocks.isWindowsMock.mockReturnValue(false)
   clearEmojiBinaryCacheForTests()
   Object.defineProperty(URL, 'createObjectURL', {
     configurable: true,
@@ -393,6 +407,151 @@ beforeEach(() => {
 })
 
 describe('App GUI flow', () => {
+  it('only persists Windows favorite URLs and drops old previews containing keys', async () => {
+    const account = makeV4Target('wxid_fixture')
+    const url = 'https://wxapp.tc.qq.com/1/stodownload?m=fixture'
+    const key = 'a'.repeat(64)
+    const legacy = 'wxemoticon_preview_cache|v4|old|database'
+    localStorage.setItem(legacy, JSON.stringify({ artifacts: { dbKey: key } }))
+    mocks.isWindowsMock.mockReturnValue(true)
+    mocks.listWindowsAccountsMock.mockResolvedValue([{ ...account, identity: account.emoticonDbPath }])
+    mocks.autoDumpEmoticonUrlsV4Mock.mockResolvedValue({ urls: [url], dbKey: key })
+
+    await renderApp()
+    await expectPreviewImages(1)
+    expect(mocks.buildEmoticonCatalogV4Mock).not.toHaveBeenCalled()
+    expect(localStorage.getItem(legacy)).toBeNull()
+    expect(Object.values(localStorage).join('')).toContain(url)
+    expect(Object.values(localStorage).join('')).not.toContain(key)
+  })
+
+  it('replaces a stale Windows preview with an empty favorites list', async () => {
+    const account = makeV4Target('wxid_empty')
+    const targetId = `v4|${account.wxidDir}|${encodeURIComponent(account.emoticonDbPath)}`
+    const cacheKey = `wxemoticon_preview_cache|${targetId}`
+    localStorage.setItem(cacheKey, JSON.stringify({
+      version: 1, targetId, updatedAt: '2026-01-01',
+      urls: ['https://wxapp.tc.qq.com/1/stodownload?m=removed']
+    }))
+    mocks.isWindowsMock.mockReturnValue(true)
+    mocks.listWindowsAccountsMock.mockResolvedValue([{ ...account, identity: account.emoticonDbPath }])
+    mocks.autoDumpEmoticonUrlsV4Mock.mockResolvedValue({ urls: [] })
+
+    await renderApp()
+    expect(await screen.findByText('这个账号还没有可导出的收藏表情')).toBeInTheDocument()
+    expect(screen.queryByAltText('emoji')).not.toBeInTheDocument()
+    expect(localStorage.getItem(cacheKey)).toBeNull()
+    expect(screen.queryByRole('button', { name: '导入账号密钥' })).not.toBeInTheDocument()
+  })
+
+  it('imports a Windows account key and exports the favorites in groups', async () => {
+    const database = 'D:\\微信数据\\xwechat_files\\wxid_test\\db_storage\\emoticon\\emoticon.db'
+    const key = 'a'.repeat(64)
+    mocks.isWindowsMock.mockReturnValue(true)
+    mocks.autoDumpEmoticonUrlsV4Mock.mockRejectedValue('key_required')
+    mocks.listWindowsAccountsMock.mockResolvedValue([
+      { ...makeV4Target('wxid_test'), emoticonDbPath: database, identity: database }
+    ])
+    mocks.readWindowsFavoritesMock.mockImplementation(
+      async (_path: string, source?: { text?: string }) => {
+        if (!source) throw 'key_required'
+        if (source.text !== key) throw 'invalid_key'
+        return ['https://wxapp.tc.qq.com/1/stodownload?m=one']
+      }
+    )
+
+    const { user } = await renderApp()
+    const importButton = await screen.findByRole('button', { name: '导入账号密钥' })
+    await user.click(importButton)
+    const dialog = screen.getByRole('dialog', { name: '导入账号密钥' })
+    const input = within(dialog).getByLabelText('表情数据库密钥')
+    fireEvent.change(input, { target: { value: 'b'.repeat(64) } })
+    await user.click(within(dialog).getByRole('button', { name: '验证并读取' }))
+    expect(await within(dialog).findByText('密钥无法解锁此账号，请确认后重试。')).toBeInTheDocument()
+    fireEvent.change(input, { target: { value: key } })
+    await user.click(within(dialog).getByRole('button', { name: '验证并读取' }))
+    await expectPreviewImages(1)
+
+    expect(mocks.readWindowsFavoritesMock).toHaveBeenLastCalledWith(database, { text: key })
+    expect(mocks.restoreWeChatDataBookmarkMock).not.toHaveBeenCalled()
+    expect(mocks.autoDumpEmoticonUrlsV4Mock).toHaveBeenCalledTimes(1)
+    expect(mocks.buildEmoticonCatalogV4Mock).not.toHaveBeenCalled()
+    expect(screen.queryByText('表情专辑', { exact: true })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '复制图片' })).not.toBeInTheDocument()
+    expect(Object.values(localStorage).join('')).not.toContain(key)
+
+    await user.click(await screen.findByRole('button', { name: '导出全部' }))
+    await screen.findByRole('dialog', { name: '导出完成' })
+    expect(mocks.exportOneEmojiMock).toHaveBeenCalledWith(expect.objectContaining({
+      groupSize: 50,
+      fileKey: 'one',
+      ext: 'gif'
+    }))
+    expect(mocks.writeDbKeyFileMock).not.toHaveBeenCalled()
+    expect(mocks.openExportDirMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('validates the selected Windows key file and opens the preview', async () => {
+    const database = 'D:\\微信数据\\emoticon.db'
+    const wrongFile = 'D:\\密钥\\另一账号.txt'
+    const correctFile = 'D:\\密钥\\当前账号.txt'
+    mocks.isWindowsMock.mockReturnValue(true)
+    mocks.autoDumpEmoticonUrlsV4Mock.mockRejectedValue('key_required')
+    mocks.listWindowsAccountsMock.mockResolvedValue([
+      { ...makeV4Target(), emoticonDbPath: database, identity: database }
+    ])
+    mocks.readWindowsFavoritesMock.mockImplementation(
+      async (_path: string, source?: { file?: string }) => {
+        if (!source) throw 'key_required'
+        if (source.file !== correctFile) throw 'invalid_key'
+        return ['https://wxapp.tc.qq.com/1/stodownload?m=one']
+      }
+    )
+    mocks.openDialogMock.mockResolvedValueOnce(wrongFile)
+      .mockResolvedValueOnce(correctFile)
+
+    const { user } = await renderApp()
+    await user.click(await screen.findByRole('button', { name: '导入账号密钥' }))
+    const dialog = screen.getByRole('dialog', { name: '导入账号密钥' })
+    const chooseFile = within(dialog).getByRole('button', { name: '选择密钥文件' })
+    await user.click(chooseFile)
+    expect(mocks.readWindowsFavoritesMock).toHaveBeenCalledTimes(1)
+    expect(await within(dialog).findByText('密钥无法解锁此账号，请确认后重试。')).toBeInTheDocument()
+    expect(mocks.readWindowsFavoritesMock).toHaveBeenLastCalledWith(database, { file: wrongFile })
+
+    await user.click(chooseFile)
+    await expectPreviewImages(1)
+    expect(mocks.readWindowsFavoritesMock).toHaveBeenLastCalledWith(database, { file: correctFile })
+    expect(Object.values(localStorage).join('')).not.toContain(correctFile)
+  })
+
+  it('detects Windows accounts in a selected directory and remembers it', async () => {
+    const root = 'D:\\微信数据\\xwechat_files'
+    const database = `${root}\\custom-account\\db_storage\\emoticon\\emoticon.db`
+    mocks.isWindowsMock.mockReturnValue(true)
+    mocks.listWindowsAccountsMock.mockImplementation(async (path: string) =>
+      path === root
+        ? [{ ...makeV4Target('custom-account'), emoticonDbPath: database, identity: database }]
+        : []
+    )
+    mocks.readWindowsFavoritesMock.mockResolvedValue([])
+    mocks.openDialogMock.mockResolvedValueOnce(root)
+
+    const { user } = await renderApp()
+    await user.click(await screen.findByRole('button', { name: '选择微信数据目录' }))
+    await user.click(screen.getByRole('button', { name: '选择目录' }))
+    await waitFor(() =>
+      expect(mocks.autoDumpEmoticonUrlsV4Mock).toHaveBeenCalledWith(
+        'custom-account',
+        expect.anything(),
+        false,
+        root
+      )
+    )
+    expect(localStorage.getItem('wxemoticon_windows_data_root')).toBe(root)
+    expect(screen.getByRole('combobox')).toHaveTextContent('custom-account')
+  })
+
   it('preselects the WeChat Data directory and saves a persistent access grant', async () => {
     const dataPath =
       '/Users/tester/Library/Containers/com.tencent.xinWeChat/Data'

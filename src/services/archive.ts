@@ -33,12 +33,14 @@ export type AutoDumpUrlsResult = {
 export async function autoDumpEmoticonUrlsV4(
   wxidDir: string,
   wechatAppPath?: string,
-  allowKeyDump = true
+  allowKeyDump = true,
+  dataRoot?: string
 ): Promise<AutoDumpUrlsResult> {
   return await invoke<AutoDumpUrlsResult>('auto_dump_emoticon_urls_v4', {
     wechatAppPath,
     wxidDir,
-    allowKeyDump
+    allowKeyDump,
+    dataRoot: dataRoot || null
   })
 }
 

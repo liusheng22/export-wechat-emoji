@@ -31,6 +31,18 @@ md5 = "0.7"
 miniz_oxide = "0.8"
 reqwest = { version = "0.11", default-features = false, features = ["blocking", "native-tls"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.24.1"
 objc = "0.2.7"
@@ -44,17 +56,14 @@ dev-tools = []
 name = "导出微信表情包"
 path = "src/main.rs"
 
-[[bin]]
+[[example]]
 name = "extract-emoticon-urls"
-path = "src/bin/extract-emoticon-urls.rs"
 required-features = ["dev-tools"]
 
-[[bin]]
+[[example]]
 name = "debug-emoticon-catalog"
-path = "src/bin/debug-emoticon-catalog.rs"
 required-features = ["dev-tools"]
 
-[[bin]]
+[[example]]
 name = "diagnose-package-assets"
-path = "src/bin/diagnose-package-assets.rs"
 required-features = ["dev-tools"]

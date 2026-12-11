@@ -7,6 +7,8 @@ import FavoriteRoundedIcon from '@mui/icons-material/FavoriteRounded'
 import PhotoLibraryOutlinedIcon from '@mui/icons-material/PhotoLibraryOutlined'
 import SearchRoundedIcon from '@mui/icons-material/SearchRounded'
 import SettingsOutlinedIcon from '@mui/icons-material/SettingsOutlined'
+import WidgetsOutlinedIcon from '@mui/icons-material/WidgetsOutlined'
+import OpenInNewOutlinedIcon from '@mui/icons-material/OpenInNewOutlined'
 import {
   Avatar,
   Box,
@@ -24,6 +26,7 @@ import {
   fetchBinaryWithFallback,
   type FetchBinaryResult
 } from '../../services/downloader'
+import { WXKIT_URL } from '../../consts/app'
 import {
   extFromBytes,
   extFromContentType,
@@ -165,6 +168,9 @@ interface SidebarProps {
   albums: EmojiAlbum[]
   favoritesCount: number
   catalogMode: EmoticonCatalogMode
+  showAlbums: boolean
+  openSystem: (target: string) => Promise<void>
+  showToastMessage: (message: string, severity: 'success' | 'info' | 'warning' | 'error') => void
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -178,9 +184,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onViewChange,
   albums,
   favoritesCount,
-  catalogMode
+  catalogMode,
+  showAlbums,
+  openSystem,
+  showToastMessage
 }) => {
   const [query, setQuery] = useState('')
+  const [wxkitNew, setWxkitNew] = useState(() => {
+    try {
+      return localStorage.getItem('wxemoticon_wxkit_seen') !== '1'
+    } catch {
+      return false
+    }
+  })
   const deferredQuery = useDeferredValue(query.trim().toLowerCase())
   const visibleAlbums = deferredQuery
     ? albums.filter((album) => album.name.toLowerCase().includes(deferredQuery))
@@ -253,6 +269,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </ListItem>
           </List>
 
+          {showAlbums && <Box>
           <Box
             sx={{
               mt: 2,
@@ -353,11 +370,69 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </Typography>
             )}
           </List>
+          </Box>}
         </Box>
       </Box>
 
       <Divider />
       <List disablePadding sx={{ py: 0.75 }}>
+        <ListItem disablePadding>
+          <ListItemButton
+            onClick={() => {
+              try {
+                localStorage.setItem('wxemoticon_wxkit_seen', '1')
+              } catch {
+                // ignore storage failures (private mode etc.)
+              }
+              setWxkitNew(false)
+              openSystem(WXKIT_URL).catch(() =>
+                showToastMessage('无法打开 GitHub', 'warning')
+              )
+            }}
+            aria-label="更多微信工具 wxkit"
+          >
+            <ListItemIcon sx={{ minWidth: 38 }}>
+              <WidgetsOutlinedIcon sx={{ fontSize: 18 }} />
+            </ListItemIcon>
+            <ListItemText
+              primary={
+                <Box
+                  component="span"
+                  sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.25 }}
+                >
+                  更多微信工具
+                  <OpenInNewOutlinedIcon
+                    sx={{ fontSize: 13, color: 'text.disabled' }}
+                  />
+                </Box>
+              }
+              secondary="瘦身 · 导出聊天 · 撤回"
+              primaryTypographyProps={{ variant: 'body2', fontWeight: 550 }}
+              secondaryTypographyProps={{
+                variant: 'caption',
+                noWrap: true,
+                sx: { mt: 0.1 }
+              }}
+            />
+            {wxkitNew && (
+              <Box
+                sx={{
+                  px: 0.75,
+                  py: 0.15,
+                  mr: 0.5,
+                  borderRadius: 1,
+                  bgcolor: 'primary.main',
+                  color: 'primary.contrastText',
+                  fontSize: 10,
+                  fontWeight: 600,
+                  lineHeight: 1.5
+                }}
+              >
+                NEW
+              </Box>
+            )}
+          </ListItemButton>
+        </ListItem>
         <ListItem disablePadding>
           <ListItemButton
             selected={currentView === 'settings'}

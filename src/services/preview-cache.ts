@@ -101,3 +101,17 @@ export function clearPreviewCache(targetId: string): void {
     // The existing on-disk cleanup still runs even if storage is unavailable.
   }
 }
+
+// Older Windows builds stored the key and potentially non-favorite URLs together.
+export function clearLegacyWindowsPreviewCaches(): void {
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i)
+      if (!key?.startsWith(PREVIEW_CACHE_PREFIX + 'v4|')) continue
+      const raw = localStorage.getItem(key)
+      if (raw?.includes('"artifacts"')) localStorage.removeItem(key)
+    }
+  } catch {
+    // Storage may be unavailable in this WebView session.
+  }
+}

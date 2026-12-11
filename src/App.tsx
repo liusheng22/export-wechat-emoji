@@ -25,6 +25,7 @@ import {
   InputLabel,
   Link,
   LinearProgress,
+  Avatar,
   MenuItem,
   Menu,
   Pagination,
@@ -52,7 +53,6 @@ import {
   homeDir,
   join
 } from '@tauri-apps/api/path'
-import { Command } from '@tauri-apps/api/shell'
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import { StatusBanner } from './components/Common/StatusBanner'
@@ -62,7 +62,8 @@ import {
   APP_VERSION,
   DEVELOPER_EMAIL,
   GITHUB_REPOSITORY_URL,
-  STICKERHUB_URL
+  STICKERHUB_URL,
+  WXKIT_URL
 } from './consts/app'
 import { text } from './consts/text'
 import {
@@ -85,6 +86,7 @@ import {
   exportedEmojiExistsByKey,
   exportOneEmoji,
   openExportDir,
+  openSystemTarget,
   writeDbKeyFile,
   writeUrlsFile,
   writeUsageReadme
@@ -96,6 +98,7 @@ import {
   submitMissingAlbumEmailFeedback
 } from './services/feedback'
 import {
+  clearLegacyWindowsPreviewCaches,
   clearPreviewCache,
   readPreviewCache,
   writePreviewCache
@@ -124,6 +127,15 @@ import {
   saveWeChatDataBookmark,
   type WeChatDataAccessStatus
 } from './services/wechat-data-access'
+import {
+  clearWindowsKey,
+  isWindowsDesktop,
+  listWindowsAccounts,
+  readWindowsFavorites,
+  type WindowsKeySource
+} from './services/windows-favorites'
+
+const WINDOWS_DATA_ROOT_KEY = 'wxemoticon_windows_data_root'
 
 type FlowStage =
   | 'idle'
@@ -164,6 +176,7 @@ type LoadPreviewOptions = {
   intent?: PreviewTaskIntent
   activationGeneration?: number
   cachedPreview?: boolean
+  windowsKey?: WindowsKeySource
 }
 
 type IncompleteExport = {
@@ -259,6 +272,14 @@ function orderUrls(
 }
 
 function App() {
+  const isWindows = isWindowsDesktop()
+  const [windowsDataRoot, setWindowsDataRoot] = useState(
+    () => localStorage.getItem(WINDOWS_DATA_ROOT_KEY) || ''
+  )
+  const [windowsKeyDialogOpen, setWindowsKeyDialogOpen] = useState(false)
+  const [windowsKey, setWindowsKey] = useState('')
+  const [windowsKeyError, setWindowsKeyError] = useState('')
+  const [windowsNeedsKey, setWindowsNeedsKey] = useState(false)
   // wxapp 域名
   const wxappDomain = 'wxapp.tc.qq.com'
   // vweixinf 域名
@@ -493,7 +514,7 @@ function App() {
     : ''
 
   const catalogNotice = useMemo(() => {
-    if (flowStage !== 'ready') {
+    if (isWindows || flowStage !== 'ready') {
       return null
     }
 
@@ -529,7 +550,7 @@ function App() {
       severity: 'info' as const,
       message: '暂时无法读取表情专辑。'
     }
-  }, [catalogMode, catalogWarnings, flowStage, selectedTargetMeta?.kind])
+  }, [catalogMode, catalogWarnings, flowStage, isWindows, selectedTargetMeta?.kind])
 
   function buildWeChatAccessHint(
     diag: WeChatEnvironmentDiag | null
@@ -561,19 +582,19 @@ function App() {
     return '未检测到微信表情包数据。请确认已安装并登录微信；可在「设置」中授权微信数据目录，避免每次启动重复出现系统访问提示。如果微信已登录但仍为空，请点击“刷新”，或在系统设置中为本应用开启“完全磁盘访问权限”后重试。'
   }
 
-  async function refreshTargets() {
+  async function refreshTargets(dataRoot = windowsDataRoot) {
     setTargetsLoading(true)
     setTargetsError(null)
     setTargetsHint(null)
     try {
-      const [list, currentProfile] = await Promise.all([
-        findEmojiTargetsWithMeta(),
-        readCurrentWeChatAccountProfile().catch(() => null)
-      ])
-      const mergedTargets = mergeCurrentAccountProfileIntoTargets(
-        list,
-        currentProfile
-      )
+      const mergedTargets = isWindows
+        ? await listWindowsAccounts(dataRoot)
+        : await Promise.all([
+            findEmojiTargetsWithMeta(),
+            readCurrentWeChatAccountProfile().catch(() => null)
+          ]).then(([list, profile]) =>
+            mergeCurrentAccountProfileIntoTargets(list, profile)
+          )
       // Prefer current likely account first, then v4 targets, then latest activity.
       mergedTargets.sort((a, b) => {
         if (!!a.isCurrentLikelyAccount !== !!b.isCurrentLikelyAccount) {
@@ -593,14 +614,16 @@ function App() {
 
       if (last && values.includes(last)) {
         setSelectedTargetValue(last)
-      } else if (values.length === 1) {
-        setSelectedTargetValue(values[0])
-      } else if (values.length > 1) {
+      } else {
         // Default to the most recently updated target.
-        setSelectedTargetValue(values[0])
+        setSelectedTargetValue(values[0] || '')
       }
 
       if (!mergedTargets.length) {
+        if (isWindows) {
+          setTargetsHint('没有找到微信 4.x 账号。请确认已登录，或在设置中选择 xwechat_files 数据目录。')
+          return
+        }
         const diag = await diagnoseWeChatEnvironment().catch(() => null)
         const hint = buildWeChatAccessHint(diag)
         if (hint) {
@@ -610,9 +633,14 @@ function App() {
         }
       }
     } catch {
-      setTargetsError('无法扫描微信账号。请检查磁盘访问权限后重试。')
+      setTargetsError(
+        isWindows
+          ? '无法读取微信数据目录。请在设置中检查目录位置后刷新。'
+          : '无法扫描微信账号。请检查磁盘访问权限后重试。'
+      )
       setTargetsHint(null)
       setTargets([])
+      setSelectedTargetValue('')
     } finally {
       setTargetsLoading(false)
     }
@@ -620,19 +648,25 @@ function App() {
 
   useEffect(() => {
     // Restore the persisted directory scope before the first WeChat scan.
-    restoreWeChatDataBookmark()
-      .then((status) => {
-        setWechatDataAccess(status)
-        setWechatDataAccessError(null)
-      })
-      .catch((error: unknown) => {
-        const detail = error instanceof Error ? error.message : String(error)
-        setWechatDataAccessError(detail || '恢复微信数据目录授权失败')
-      })
-      .finally(() => {
-        setWechatDataAccessLoading(false)
-        void refreshTargets()
-      })
+    if (isWindows) {
+      clearLegacyWindowsPreviewCaches()
+      setWechatDataAccessLoading(false)
+      void refreshTargets()
+    } else {
+      restoreWeChatDataBookmark()
+        .then((status) => {
+          setWechatDataAccess(status)
+          setWechatDataAccessError(null)
+        })
+        .catch((error: unknown) => {
+          const detail = error instanceof Error ? error.message : String(error)
+          setWechatDataAccessError(detail || '恢复微信数据目录授权失败')
+        })
+        .finally(() => {
+          setWechatDataAccessLoading(false)
+          void refreshTargets()
+        })
+    }
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
     downloadDir()
       .then(setDownloadDirPath)
@@ -738,6 +772,68 @@ function App() {
     }
   }
 
+  async function setWindowsDirectory(path: string) {
+    localStorage.setItem(WINDOWS_DATA_ROOT_KEY, path)
+    setWindowsDataRoot(path)
+    await refreshTargets(path)
+  }
+
+  async function chooseWindowsDirectory() {
+    try {
+      const path = await open({
+        title: '选择微信 xwechat_files 数据目录',
+        multiple: false,
+        directory: true,
+        defaultPath: windowsDataRoot || undefined
+      })
+      if (typeof path === 'string' && path) {
+        await setWindowsDirectory(path)
+      }
+    } catch {
+      showToastMessage('无法选择微信数据目录，请重试', 'warning')
+    }
+  }
+
+  function openWindowsKeyDialog() {
+    setWindowsKey('')
+    setWindowsKeyError('')
+    setWindowsKeyDialogOpen(true)
+  }
+
+  function closeWindowsKeyDialog() {
+    if (!isPreviewLoading) {
+      setWindowsKeyDialogOpen(false)
+      setWindowsKey('')
+      setWindowsKeyError('')
+    }
+  }
+
+  async function chooseWindowsKeyFile() {
+    const target = selectedTargetMeta
+    const generation = activationGenerationRef.current
+    if (target?.kind !== 'v4') return
+
+    try {
+      const path = await open({
+        title: '选择表情数据库密钥文件',
+        multiple: false,
+        filters: [{ name: '密钥文件', extensions: ['txt', 'key'] }]
+      })
+      if (!path || typeof path !== 'string' || generation !== activationGenerationRef.current) {
+        return
+      }
+      setWindowsKey('')
+      setWindowsKeyError('')
+      await loadPreview({
+        target,
+        activationGeneration: generation,
+        windowsKey: { file: path }
+      })
+    } catch {
+      setWindowsKeyError('无法打开文件选择窗口，请重试。')
+    }
+  }
+
   useEffect(() => {
     localStorage.setItem(EMOJI_SORT_ORDER_STORAGE_KEY, emojiSortOrder)
   }, [emojiSortOrder])
@@ -798,6 +894,23 @@ function App() {
   useEffect(() => {
     const target = selectedTargetMeta
     if (!target || !selectedTargetValue) {
+      if (isWindows) {
+        lastActivatedTargetIdRef.current = ''
+        activeTargetIdRef.current = ''
+        activePreviewTaskRef.current = null
+        activationGenerationRef.current += 1
+        setPreviewTaskIntent(null)
+        setRawUrls([])
+        setCatalogFavorites([])
+        setFlowStage('idle')
+        setFlowError(null)
+        setFlowHint('')
+        setRestoredCacheNotice(null)
+        setWindowsNeedsKey(false)
+        setWindowsKeyDialogOpen(false)
+        setWindowsKey('')
+        setWindowsKeyError('')
+      }
       return
     }
     const targetId = valueOfTarget(target)
@@ -829,6 +942,10 @@ function App() {
     setWeChatRunningMatches([])
     setLastDumpResult(null)
     setRestoredCacheNotice(null)
+    setWindowsNeedsKey(false)
+    setWindowsKeyDialogOpen(false)
+    setWindowsKey('')
+    setWindowsKeyError('')
 
     const cache = readPreviewCache(targetId)
     if (cache) {
@@ -842,6 +959,16 @@ function App() {
     }
 
     if (target.kind !== 'v4') {
+      return
+    }
+
+    if (isWindows) {
+      void loadPreview({
+        target,
+        intent: 'auto-refresh',
+        activationGeneration: generation,
+        cachedPreview: Boolean(cache)
+      })
       return
     }
 
@@ -1028,9 +1155,7 @@ function App() {
     return 50
   }
 
-  async function openSystem(target: string) {
-    await new Command('open-dir', [target]).execute()
-  }
+  const openSystem = openSystemTarget
 
   async function openStickerHub() {
     try {
@@ -1152,6 +1277,8 @@ function App() {
 
     if (activeTargetIdRef.current === targetId) {
       setRawUrls([])
+      setCatalogFavorites([])
+      setRestoredCacheNotice(null)
       setPreviewPage(1)
       setLastDumpResult(null)
       setFlowError(null)
@@ -1161,6 +1288,16 @@ function App() {
 
     if (target.kind !== 'v4') {
       showToastMessage('已清除当前账号缓存', 'success')
+      return
+    }
+    if (isWindows) {
+      try {
+        await clearWindowsKey(target.emoticonDbPath)
+        setWindowsNeedsKey(false)
+        showToastMessage('已清除当前账号缓存', 'success')
+      } catch {
+        showToastMessage('无法清除已保存的密钥，请重试', 'warning')
+      }
       return
     }
     const wxid = target.wxidDir
@@ -1217,6 +1354,10 @@ function App() {
       }
 
       if (!targets.length) {
+        if (isWindows) {
+          setCurrentView('settings')
+          return
+        }
         const diag = await diagnoseWeChatEnvironment().catch(() => null)
         const tip = buildWeChatAccessHint(diag) || buildNoTargetsHint(diag)
         setFlowError(tip)
@@ -1265,6 +1406,49 @@ function App() {
     }
 
     try {
+      if (isWindows && target.kind === 'v4') {
+        let urls: string[]
+        if (options.windowsKey) {
+          setFlowStage('offlineParsing')
+          setFlowHint('正在读取本地收藏表情…')
+          urls = await readWindowsFavorites(target.emoticonDbPath, options.windowsKey)
+        } else {
+          setFlowStage('preparingWeChatCopy')
+          setFlowHint('正在获取微信数据…')
+          flowActiveRef.current = true
+          activeFlowWxidRef.current = target.wxidDir
+          const result = await autoDumpEmoticonUrlsV4(
+            target.wxidDir, wechatAppPath, intent !== 'auto-refresh', windowsDataRoot
+          )
+          urls = result.urls
+        }
+        if (!belongsToActiveTarget()) {
+          return
+        }
+        flowActiveRef.current = false
+        if (options.windowsKey) {
+          setWindowsKeyDialogOpen(false)
+          setWindowsKey('')
+          setWindowsKeyError('')
+        }
+        if (urls.length) {
+          writePreviewCache(targetId, urls)
+        } else {
+          clearPreviewCache(targetId)
+        }
+        setRestoredCacheNotice(null)
+        setWindowsNeedsKey(false)
+        setRawUrls(urls)
+        setCatalogFavorites(urls)
+        setCatalogMode('favorites_only')
+        if (intent !== 'auto-refresh') {
+          setCurrentView('favorites')
+        }
+        setFlowStage('ready')
+        setFlowHint('')
+        return
+      }
+
       if (target.kind === 'legacy') {
         setFlowStage('offlineParsing')
         setFlowHint('正在解析旧版微信数据…')
@@ -1349,6 +1533,9 @@ function App() {
       setLastDumpResult(result)
       const urls = result.urls || []
       const catalog = await buildEmoticonCatalogV4(target.wxidDir, result.dbKey)
+      if (!belongsToActiveTarget()) {
+        return
+      }
       const favorites = catalog.favorites?.length ? catalog.favorites : urls
       const nextAlbums = catalog.albums || []
       const nextMode = catalog.mode || 'unavailable'
@@ -1393,6 +1580,52 @@ function App() {
       flowActiveRef.current = false
 
       const textMsg = msg || '自动导出失败'
+      if (isWindows) {
+        setFlowHint('')
+        setFlowStage(hadPreview ? 'ready' : 'idle')
+        if (hadPreview) {
+          setCatalogFavorites(rawUrls)
+        }
+        // 一键获取失败：密钥相关的错误引导到手动输入（保留读取出的缓存预览）。
+        const keyIssue =
+          textMsg === 'key_required' ||
+          textMsg === 'invalid_key' ||
+          textMsg.includes('超时') ||
+          textMsg.includes('timed out') ||
+          textMsg.includes('未检测到运行中的微信') ||
+          textMsg.includes('抓取到的密钥无法解锁') ||
+          textMsg.includes('权限不足')
+        if (keyIssue) {
+          setWindowsNeedsKey(true)
+          if (options.windowsKey) {
+            setWindowsKeyError('密钥无法解锁此账号，请确认后重试。')
+          } else if (intent !== 'auto-refresh') {
+            openWindowsKeyDialog()
+            setWindowsKeyError(
+              '自动获取密钥未成功。请确认微信正在运行并已登录所选账号；也可以手动粘贴 64 位密钥。'
+            )
+          } else if (hadPreview) {
+            showToastMessage('自动获取密钥未成功，已保留缓存预览', 'warning')
+          }
+          return
+        }
+        const windowsReadMessages: Record<string, string> = {
+          key_file_unreadable: '无法读取密钥文件，请重新选择。',
+          key_file_format: '密钥文件应只包含一组 64 位十六进制字符。',
+          cache_unavailable: '无法访问本地密钥缓存，请检查应用目录权限。'
+        }
+        const friendly = windowsReadMessages[textMsg] ||
+          '无法读取收藏表情。请检查微信数据目录，或刷新账号后重试。'
+        if (options.windowsKey) {
+          setWindowsKeyError(friendly)
+        } else if (hadPreview) {
+          showToastMessage('刷新失败，已保留缓存预览', 'warning')
+        } else {
+          setFlowError(friendly)
+          setFlowStage('error')
+        }
+        return
+      }
       if (textMsg.includes('WECHAT_RUNNING')) {
         // Only required when we need to dump/re-dump key.
         setWechatMustQuit(true)
@@ -1671,6 +1904,7 @@ function App() {
         )
       )
       if (
+        !isWindows &&
         selectedTargetMeta?.kind === 'v4' &&
         lastDumpResult?.dbKey &&
         lastDumpResult.dbKey.length >= 32
@@ -1863,14 +2097,17 @@ function App() {
         targets={targets}
         selectedTargetValue={selectedTargetValue}
         onSelectChange={selectChange}
-        onRefreshTargets={refreshTargets}
+        onRefreshTargets={() => void refreshTargets()}
         targetsLoading={targetsLoading}
-        isExporting={isExporting}
+        isExporting={isExporting || (isWindows && windowsKeyDialogOpen)}
         currentView={currentView}
         onViewChange={handleViewChange}
         albums={albums}
         favoritesCount={catalogFavorites.length}
         catalogMode={catalogMode}
+        showAlbums={!isWindows}
+        openSystem={openSystem}
+        showToastMessage={showToastMessage}
       />
 
       <Box
@@ -1987,7 +2224,7 @@ function App() {
               </Alert>
             )}
 
-            {!wechatDataAccess && !wechatDataAccessLoading && !targetsError && (
+            {!isWindows && !wechatDataAccess && !wechatDataAccessLoading && !targetsError && (
               <Alert
                 severity="info"
                 sx={{ mb: 2 }}
@@ -2006,6 +2243,30 @@ function App() {
               </Alert>
             )}
 
+            {isWindows && (targetsError || targetsHint) && currentView !== 'settings' && (
+              <Button size="small" onClick={() => setCurrentView('settings')} sx={{ mb: 2 }}>
+                选择微信数据目录
+              </Button>
+            )}
+            {isWindows && windowsNeedsKey && currentView === 'favorites' && (
+              <Alert
+                severity="info"
+                sx={{ mb: 2 }}
+                action={
+                  <Button
+                    size="small"
+                    color="inherit"
+                    disabled={isPreviewLoading || isExporting}
+                    onClick={openWindowsKeyDialog}
+                  >
+                    导入账号密钥
+                  </Button>
+                }
+              >
+                此账号需要已有的表情数据库密钥才能读取收藏。
+              </Alert>
+            )}
+
             <StatusBanner
               flowStage={flowStage}
               flowHint={flowHint}
@@ -2014,7 +2275,7 @@ function App() {
               wechatRunningMatches={wechatRunningMatches}
               onRetry={() => void loadPreview()}
               onOpenLogDir={openLogDir}
-              isV4={selectedTargetMeta?.kind === 'v4'}
+              isV4={!isWindows && selectedTargetMeta?.kind === 'v4'}
             />
 
             {(currentView === 'favorites' ||
@@ -2265,7 +2526,7 @@ function App() {
                     showImgList={showImgList}
                     previewPage={previewPage}
                     previewPageSize={previewPageSize}
-                    copyEmojiImage={copyEmojiImage}
+                    copyEmojiImage={isWindows ? undefined : copyEmojiImage}
                     copyingEmojiKeys={copyingEmojiKeys}
                     openSystem={openSystem}
                     setShowImgList={setShowImgList}
@@ -2274,7 +2535,9 @@ function App() {
                         ? currentStickerHubState.status === 'not_found'
                           ? '这个专辑还没有收录'
                           : '此专辑暂时无法预览'
-                        : undefined
+                        : isWindows && flowStage === 'ready'
+                          ? '这个账号还没有可导出的收藏表情'
+                          : undefined
                     }
                     emptyDescription={
                       currentView.startsWith('album|') ? (
@@ -2394,7 +2657,25 @@ function App() {
                             : '旧版微信账号，仅支持个人收藏'
                         }
                       />
-                      {selectedTargetMeta.kind === 'v4' && (
+                      {isWindows ? (
+                        <>
+                          <Divider />
+                          <SettingsRow
+                            title="表情数据库密钥"
+                            description="导入已有的密钥，用于读取当前账号的收藏"
+                            action={
+                              <Button
+                                variant="outlined"
+                                size="small"
+                                disabled={isExporting || isPreviewLoading}
+                                onClick={openWindowsKeyDialog}
+                              >
+                                导入密钥
+                              </Button>
+                            }
+                          />
+                        </>
+                      ) : selectedTargetMeta.kind === 'v4' && (
                         <>
                           <Divider />
                           <SettingsRow
@@ -2447,7 +2728,7 @@ function App() {
                         description="遇到读取异常时，可清除缓存后重新读取"
                         action={
                           <Stack direction="row" spacing={1}>
-                            {selectedTargetMeta.kind === 'v4' && (
+                            {!isWindows && selectedTargetMeta.kind === 'v4' && (
                               <Button
                                 variant="outlined"
                                 onClick={() => void openLogDir()}
@@ -2460,7 +2741,7 @@ function App() {
                               variant="outlined"
                               color="warning"
                               onClick={() => setConfirmClearCacheOpen(true)}
-                              disabled={isExporting}
+                              disabled={isExporting || (isWindows && isPreviewLoading)}
                               size="small"
                             >
                               清除缓存
@@ -2475,6 +2756,43 @@ function App() {
                     </Alert>
                   )}
 
+                  {isWindows ? (
+                    <SettingsGroup title="微信数据目录">
+                      <SettingsRow
+                        title={windowsDataRoot ? '自定义目录' : '自动查找'}
+                        description={
+                          windowsDataRoot ? (
+                            <Box component="span" sx={{ overflowWrap: 'anywhere' }}>
+                              {windowsDataRoot}
+                            </Box>
+                          ) : (
+                            '微信数据迁移过时，可以指定 xwechat_files 文件夹'
+                          )
+                        }
+                        action={
+                          <Stack direction="row" spacing={1}>
+                            {windowsDataRoot && (
+                              <Button
+                                size="small"
+                                disabled={targetsLoading || isPreviewLoading || isExporting}
+                                onClick={() => void setWindowsDirectory('')}
+                              >
+                                恢复自动查找
+                              </Button>
+                            )}
+                            <Button
+                              variant="outlined"
+                              size="small"
+                              disabled={targetsLoading || isPreviewLoading || isExporting}
+                              onClick={() => void chooseWindowsDirectory()}
+                            >
+                              选择目录
+                            </Button>
+                          </Stack>
+                        }
+                      />
+                    </SettingsGroup>
+                  ) : (
                   <SettingsGroup title="微信应用与访问权限">
                     <Box
                       sx={{
@@ -2543,6 +2861,7 @@ function App() {
                       </Box>
                     )}
                   </SettingsGroup>
+                  )}
 
                   <SettingsGroup title="关于">
                     <SettingsRow
@@ -2552,6 +2871,7 @@ function App() {
                         <Typography variant="body2">v{APP_VERSION}</Typography>
                       }
                     />
+                    {!isWindows && <>
                     <Divider />
                     <SettingsRow
                       title="StickerHub"
@@ -2578,6 +2898,7 @@ function App() {
                         </>
                       }
                     />
+                    </>}
                     <Divider />
                     <SettingsRow
                       title="开源项目"
@@ -2597,6 +2918,63 @@ function App() {
                         </Button>
                       }
                     />
+                    <Divider />
+                    <Box
+                      sx={{
+                        px: 2,
+                        py: 1.75,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 1.75,
+                        bgcolor: (theme) =>
+                          theme.palette.mode === 'light'
+                            ? 'rgba(25, 118, 210, 0.055)'
+                            : 'rgba(25, 118, 210, 0.16)',
+                        borderLeft: 3,
+                        borderColor: 'primary.main'
+                      }}
+                    >
+                      <Avatar
+                        variant="rounded"
+                        sx={{
+                          width: 38,
+                          height: 38,
+                          borderRadius: 1.25,
+                          bgcolor: 'primary.main',
+                          color: 'primary.contrastText',
+                          fontSize: 15,
+                          fontWeight: 700,
+                          flexShrink: 0
+                        }}
+                      >
+                        wx
+                      </Avatar>
+                      <Box sx={{ minWidth: 0, flex: 1 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                          wxkit —— 微信清理，查收藏、聊天、公众号、撤回
+                        </Typography>
+                        <Typography
+                          variant="caption"
+                          color="text.secondary"
+                          sx={{ display: 'block', mt: 0.25 }}
+                        >
+                          清理微信空间 · 查+导出 · 还能让 AI 助手直接查询
+                        </Typography>
+                      </Box>
+                      <Button
+                        variant="contained"
+                        size="small"
+                        startIcon={<OpenInNewOutlinedIcon />}
+                        sx={{ flexShrink: 0 }}
+                        onClick={() =>
+                          openSystem(WXKIT_URL).catch(() =>
+                            showToastMessage('无法打开 GitHub', 'warning')
+                          )
+                        }
+                      >
+                        了解更多
+                      </Button>
+                    </Box>
                     <Divider />
                     <SettingsRow title="开发者" description={DEVELOPER_EMAIL} />
                   </SettingsGroup>
@@ -2826,6 +3204,70 @@ function App() {
       </Menu>
 
       {/* Dialogs and Snackbars */}
+      {isWindows && (
+        <Dialog
+          open={windowsKeyDialogOpen}
+          onClose={closeWindowsKeyDialog}
+          aria-labelledby="windows-key-dialog-title"
+          fullWidth
+          maxWidth="xs"
+        >
+          <Box
+            component="form"
+            onSubmit={(event) => {
+              event.preventDefault()
+              const key = windowsKey.trim().replace(/^0x/i, '')
+              if (!/^[a-f\d]{64}$/i.test(key)) {
+                setWindowsKeyError('请输入 64 位十六进制密钥。')
+                return
+              }
+              void loadPreview({ windowsKey: { text: key } })
+            }}
+          >
+            <DialogTitle id="windows-key-dialog-title">导入账号密钥</DialogTitle>
+            <DialogContent>
+              <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+                为 {selectedTargetName} 导入已有的表情数据库密钥。验证成功后，密钥会保存到本机。
+              </Typography>
+              <TextField
+                autoFocus
+                fullWidth
+                type="password"
+                autoComplete="off"
+                label="表情数据库密钥"
+                value={windowsKey}
+                onChange={(event) => {
+                  setWindowsKey(event.target.value)
+                  setWindowsKeyError('')
+                }}
+                error={Boolean(windowsKeyError)}
+                helperText={windowsKeyError || '64 位十六进制字符'}
+                disabled={isPreviewLoading}
+              />
+            </DialogContent>
+            <DialogActions>
+              <Button
+                type="button"
+                onClick={() => void chooseWindowsKeyFile()}
+                disabled={isPreviewLoading}
+                sx={{ mr: 'auto' }}
+              >
+                选择密钥文件
+              </Button>
+              <Button onClick={closeWindowsKeyDialog} disabled={isPreviewLoading}>
+                取消
+              </Button>
+              <Button
+                type="submit"
+                variant="contained"
+                disabled={isPreviewLoading || !windowsKey.trim()}
+              >
+                {isPreviewLoading ? '正在验证…' : '验证并读取'}
+              </Button>
+            </DialogActions>
+          </Box>
+        </Dialog>
+      )}
       <Dialog
         open={!!exportResult}
         onClose={() => setExportResult(null)}
@@ -2872,6 +3314,22 @@ function App() {
                 </Box>
               </Stack>
             </Box>
+            <Typography variant="body2">
+              还需要清理微信空间、查收藏/聊天/公众号？试试同作者工具{' '}
+              <Link
+                component="button"
+                type="button"
+                underline="hover"
+                onClick={() =>
+                  openSystem(WXKIT_URL).catch(() =>
+                    showToastMessage('无法打开 GitHub', 'warning')
+                  )
+                }
+                sx={{ p: 0, border: 0, bgcolor: 'transparent', font: 'inherit', fontWeight: 650, cursor: 'pointer' }}
+              >
+                wxkit
+              </Link>
+            </Typography>
           </Stack>
         </DialogContent>
         <DialogActions>

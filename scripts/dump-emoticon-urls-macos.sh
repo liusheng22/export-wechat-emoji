@@ -72,14 +72,14 @@ echo "Found ${#DBS[@]} emoticon.db file(s)." >&2
 
 # Build / locate the offline extractor (Rust) once, then run it for every db.
 BIN=""
-if [[ -x "$ROOT_DIR/src-tauri/target/release/extract-emoticon-urls" ]]; then
-  BIN="$ROOT_DIR/src-tauri/target/release/extract-emoticon-urls"
-elif [[ -x "$ROOT_DIR/src-tauri/target/debug/extract-emoticon-urls" ]]; then
-  BIN="$ROOT_DIR/src-tauri/target/debug/extract-emoticon-urls"
+if [[ -x "$ROOT_DIR/src-tauri/target/release/examples/extract-emoticon-urls" ]]; then
+  BIN="$ROOT_DIR/src-tauri/target/release/examples/extract-emoticon-urls"
+elif [[ -x "$ROOT_DIR/src-tauri/target/debug/examples/extract-emoticon-urls" ]]; then
+  BIN="$ROOT_DIR/src-tauri/target/debug/examples/extract-emoticon-urls"
 elif command -v cargo >/dev/null 2>&1; then
   echo "Building offline extractor (first time may take a while)..." >&2
-  (cd "$ROOT_DIR/src-tauri" && cargo build --quiet --bin extract-emoticon-urls)
-  BIN="$ROOT_DIR/src-tauri/target/debug/extract-emoticon-urls"
+  (cd "$ROOT_DIR/src-tauri" && cargo build --quiet --features dev-tools --example extract-emoticon-urls)
+  BIN="$ROOT_DIR/src-tauri/target/debug/examples/extract-emoticon-urls"
 fi
 
 if [[ -z "$BIN" || ! -x "$BIN" ]]; then

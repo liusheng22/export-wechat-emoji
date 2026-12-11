@@ -6,6 +6,16 @@
 mod stickerhub;
 mod emoji_file_cache;
 mod wechat_data_bookmark;
+#[cfg(any(target_os = "windows", test))]
+#[path = "../../cli/src/wechat_db.rs"]
+mod wechat_db;
+#[cfg(all(target_os = "windows", not(test)))]
+#[path = "../../cli/src/keyscan.rs"]
+mod keyscan;
+#[cfg(all(target_os = "windows", not(test)))]
+#[path = "../../cli/src/windows.rs"]
+mod windows_cli;
+mod windows_favorites;
 
 use aes::{Aes128, Aes256};
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -18,12 +28,17 @@ use rusqlite::Connection;
 use serde::Serialize;
 use sha2::Sha512;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(target_os = "macos")]
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use tauri::Manager;
 use reqwest::blocking::Client;
 use tempfile::NamedTempFile;
@@ -1434,13 +1449,55 @@ pub(crate) fn build_emoticon_catalog_v4(
     wxid_dir: String,
     db_key: String,
 ) -> Result<EmoticonCatalogResult, String> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
-        let _ = (wxid_dir, db_key);
-        return Err("build_emoticon_catalog_v4 is only supported on macOS".to_string());
+        let normalized_wxid = wxid_dir.trim().to_string();
+        if normalized_wxid.is_empty() {
+            return Err("wxid_dir is required".to_string());
+        }
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(home) = tauri::api::path::home_dir() {
+            roots.push(home.join("xwechat_files"));
+            roots.push(home.join("Documents").join("xwechat_files"));
+        }
+        if let Some(documents) = tauri::api::path::document_dir() {
+            roots.push(documents.join("xwechat_files"));
+        }
+        let mut emoticon_db: Option<PathBuf> = None;
+        for root in &roots {
+            if !root.is_dir() {
+                continue;
+            }
+            if let Ok(accounts) = wechat_db::find_accounts(root) {
+                if let Some(account) = accounts.iter().find(|a| a.wxid == normalized_wxid) {
+                    emoticon_db = Some(account.emoticon_db.clone());
+                    break;
+                }
+            }
+        }
+        let emoticon_db = emoticon_db
+            .ok_or_else(|| format!("未找到账号 {normalized_wxid} 的 emoticon.db"))?;
+        let key = wechat_db::normalize_hex_key(&db_key)
+            .ok_or_else(|| "invalid db key".to_string())?;
+        let decrypted = wechat_db::decrypt_db_file_v4(&emoticon_db, &key)
+            .map_err(|e| e.to_string())?;
+        let mut tmp = NamedTempFile::new().map_err(|e| format!("failed to create temp file: {e}"))?;
+        tmp.write_all(&decrypted)
+            .map_err(|e| format!("failed to write temp db: {e}"))?;
+        tmp.flush().map_err(|e| format!("failed to flush temp db: {e}"))?;
+        let conn = Connection::open(tmp.path()).map_err(|e| format!("open temp db: {e}"))?;
+        let favorites = wechat_db::collect_emoticon_urls(&conn, true).unwrap_or_else(|_| {
+            wechat_db::collect_emoticon_urls(&conn, false).unwrap_or_default()
+        });
+        Ok(EmoticonCatalogResult {
+            mode: "favorites_only".to_string(),
+            warnings: Vec::new(),
+            favorites,
+            albums: Vec::new(),
+        })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(all(target_os = "windows", not(test))))]
     {
         let normalized_wxid = wxid_dir.trim().to_string();
         if normalized_wxid.is_empty() {
@@ -1706,7 +1763,6 @@ struct WeChatCurrentAccountProfile {
     avatar_url: Option<String>,
 }
 
-#[cfg(target_os = "macos")]
 fn home_path() -> Result<PathBuf, String> {
     tauri::api::path::home_dir().ok_or_else(|| "failed to resolve home directory".to_string())
 }
@@ -1850,19 +1906,16 @@ fn decrypt_aes128_cfb_in_place(buf: &mut [u8], key: &[u8; 16], iv: &[u8; 16]) {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn parse_wechat_current_account_profile() -> Result<Option<WeChatCurrentAccountProfile>, String> {
-    let home_dir = home_path()?;
-    let config_path = home_dir.join(
-        "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/all_users/config/global_config",
-    );
-
-    if !config_path.exists() {
-        return Ok(None);
-    }
-
-    let full_data = std::fs::read(&config_path)
-        .map_err(|e| format!("failed to read {}: {e}", config_path.display()))?;
+fn read_wechat_account_profile(
+    data_root: &Path,
+    allow_avatar_fallback: bool,
+) -> Result<Option<WeChatCurrentAccountProfile>, String> {
+    let config_path = data_root.join("all_users/config/global_config");
+    let full_data = match std::fs::read(&config_path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("failed to read {}: {error}", config_path.display())),
+    };
     if full_data.len() <= 4 {
         return Ok(None);
     }
@@ -1879,8 +1932,13 @@ fn parse_wechat_current_account_profile() -> Result<Option<WeChatCurrentAccountP
 
     let wxid = extract_mmkv_string(&decrypted, "mmkv_key_user_name");
     let display_name = extract_mmkv_string(&decrypted, "mmkv_key_nick_name");
-    let avatar_url = extract_mmkv_string(&decrypted, "mmkv_key_head_img_url")
-        .or_else(|| fallback_extract_http_url(&decrypted));
+    let avatar_url = extract_mmkv_string(&decrypted, "mmkv_key_head_img_url").or_else(|| {
+        if allow_avatar_fallback {
+            fallback_extract_http_url(&decrypted)
+        } else {
+            None
+        }
+    });
 
     if wxid.is_none() && display_name.is_none() && avatar_url.is_none() {
         return Ok(None);
@@ -1902,7 +1960,10 @@ fn read_current_wechat_account_profile() -> Result<Option<WeChatCurrentAccountPr
 
     #[cfg(target_os = "macos")]
     {
-        parse_wechat_current_account_profile()
+        let root = home_path()?.join(
+            "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files",
+        );
+        read_wechat_account_profile(&root, true)
     }
 }
 
@@ -1987,7 +2048,17 @@ fn file_mtime_ms(path: String) -> Result<Option<i64>, String> {
 
 #[tauri::command]
 fn check_wechat_running(wechat_app_path: Option<String>) -> Result<WeChatRunningCheck, String> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        let running = windows_cli::wechat_is_running();
+        let _ = wechat_app_path;
+        return Ok(WeChatRunningCheck {
+            running,
+            matches: Vec::new(),
+        });
+    }
+
+    #[cfg(not(all(target_os = "windows", not(test))))]
     {
         let _ = wechat_app_path;
         return Ok(WeChatRunningCheck {
@@ -2051,10 +2122,11 @@ async fn auto_dump_emoticon_urls_v4(
     wechat_app_path: Option<String>,
     wxid_dir: String,
     allow_key_dump: Option<bool>,
+    data_root: Option<String>,
 ) -> Result<AutoDumpUrlsResult, String> {
     let allow_key_dump = allow_key_dump.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
-        auto_dump_emoticon_urls_v4_blocking(app, wechat_app_path, wxid_dir, allow_key_dump)
+        auto_dump_emoticon_urls_v4_blocking(app, wechat_app_path, wxid_dir, allow_key_dump, data_root)
     })
     .await
     .map_err(|e| format!("internal task failed: {e}"))?
@@ -2062,12 +2134,211 @@ async fn auto_dump_emoticon_urls_v4(
 
 #[cfg(not(target_os = "macos"))]
 fn auto_dump_emoticon_urls_v4_blocking(
-    _app: tauri::AppHandle,
-    _wechat_app_path: Option<String>,
-    _wxid_dir: String,
-    _allow_key_dump: bool,
+    app: tauri::AppHandle,
+    wechat_app_path: Option<String>,
+    wxid_dir: String,
+    allow_key_dump: bool,
+    data_root: Option<String>,
 ) -> Result<AutoDumpUrlsResult, String> {
-    Err("auto dump is only supported on macOS".to_string())
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        return auto_dump_emoticon_urls_windows(app, wechat_app_path, wxid_dir, allow_key_dump, data_root);
+    }
+    #[cfg(not(all(target_os = "windows", not(test))))]
+    {
+        let _ = (app, wechat_app_path, wxid_dir, allow_key_dump, data_root);
+        Err("auto dump is only supported on macOS or Windows".to_string())
+    }
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+fn auto_dump_emoticon_urls_windows(
+    app: tauri::AppHandle,
+    wechat_app_path: Option<String>,
+    wxid_dir: String,
+    allow_key_dump: bool,
+    data_root: Option<String>,
+) -> Result<AutoDumpUrlsResult, String> {
+    fn emit_flow(app: &tauri::AppHandle, wxid: &str, stage: &str, message: &str) {
+        let _ = app.emit_all(
+            "wxemoticon:flow",
+            WxEmoticonFlowEvent {
+                wxid: wxid.to_string(),
+                stage: stage.to_string(),
+                message: message.to_string(),
+            },
+        );
+    }
+
+    let wxid_dir = wxid_dir.trim().to_string();
+    if wxid_dir.is_empty() {
+        return Err("wxid_dir is required".to_string());
+    }
+    emit_flow(&app, &wxid_dir, "preparing_wechat_copy", "开始获取表情数据…");
+
+    // 1. Resolve the account's emoticon.db from xwechat_files.
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(explicit) = data_root.as_deref().map(PathBuf::from) {
+        roots.push(explicit);
+    }
+    if let Some(home) = tauri::api::path::home_dir() {
+        roots.push(home.join("xwechat_files"));
+        roots.push(home.join("Documents").join("xwechat_files"));
+    }
+    if let Some(documents) = tauri::api::path::document_dir() {
+        roots.push(documents.join("xwechat_files"));
+    }
+
+    let mut emoticon_db: Option<PathBuf> = None;
+    let mut last_error: Option<String> = None;
+    for root in &roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let accounts = match wechat_db::find_accounts(root) {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                last_error = Some(error.to_string());
+                continue;
+            }
+        };
+        if let Some(account) = accounts.iter().find(|a| a.wxid == wxid_dir) {
+            emoticon_db = Some(account.emoticon_db.clone());
+            break;
+        }
+    }
+    let emoticon_db = emoticon_db.ok_or_else(|| {
+        last_error.unwrap_or_else(|| format!("未找到账号 {wxid_dir} 的 emoticon.db；请确认微信已登录且数据目录正确"))
+    })?;
+    if let Some(urls) = windows_favorites::read_plain_favorites(&emoticon_db)? {
+        return Ok(AutoDumpUrlsResult {
+            wxid: wxid_dir,
+            db_key: String::new(),
+            db_key_file: String::new(),
+            urls_file: String::new(),
+            log_file: String::new(),
+            urls,
+        });
+    }
+
+    let app_data_dir = app
+        .path_resolver()
+        .app_data_dir()
+        .ok_or_else(|| "failed to resolve appDataDir".to_string())?;
+    let out_dir = app_data_dir.join("export-wechat-emoji");
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("failed to create app out dir: {e}"))?;
+
+    let key_file = out_dir.join(format!("emoticon_dbkey_{wxid_dir}.txt"));
+    let key_log = out_dir.join(format!("emoticon_dbkey_{wxid_dir}.log"));
+    let urls_file = out_dir.join(format!("emoticon_urls_{wxid_dir}.txt"));
+    let urls_log = out_dir.join(format!("emoticon_urls_{wxid_dir}.log"));
+    let _ = std::fs::remove_file(&urls_file);
+    let _ = std::fs::remove_file(&urls_log);
+    let _ = std::fs::write(&urls_log, "");
+
+    let mut append_log = |file: &Path, message: &str| {
+        if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+            let _ = writeln!(log, "{message}");
+        }
+    };
+
+    // 2. Resolve the key: app cache -> windows-db-keys cache -> memory capture.
+    let mut used_existing_key = false;
+    let mut db_key: Option<String> = None;
+
+    if let Some(line) = std::fs::read_to_string(&key_file).ok() {
+        if let Some(key) = wechat_db::normalize_hex_key(&line) {
+            if decrypt_emoticon_db_ok(&emoticon_db, &key) {
+                db_key = Some(key);
+                used_existing_key = true;
+            }
+        }
+    }
+    if db_key.is_none() {
+        if let Ok(cache_key) = windows_favorites::cached_key_for(&app, &emoticon_db) {
+            if decrypt_emoticon_db_ok(&emoticon_db, &cache_key) {
+                db_key = Some(cache_key);
+                used_existing_key = true;
+            }
+        }
+    }
+
+    if db_key.is_none() {
+        if !allow_key_dump {
+            return Err("key_required".to_string());
+        }
+        emit_flow(&app, &wxid_dir, "waiting_for_key", "正在从微信获取密钥…（如弹出微信登录窗口，请登录并打开一次表情面板）");
+        let wechat_bin = wechat_app_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(windows_cli::discover_wechat_bin)
+            .ok_or_else(|| "未找到微信程序（Weixin.exe / WeChat.exe）；请在设置中指定微信安装路径".to_string())?;
+        let timeout = Duration::from_secs(600);
+        let key = windows_cli::dump_db_key(&wechat_bin, &emoticon_db, &key_log, timeout)
+            .map_err(|e| e.to_string())?;
+        // Validate the captured key against this database before trusting it.
+        if !decrypt_emoticon_db_ok(&emoticon_db, &key) {
+            return Err("抓取到的密钥无法解锁该账号的数据库；请确认已登录所选账号后重试。".to_string());
+        }
+        append_log(&urls_log, "[info] captured db key from WeChat process memory");
+        std::fs::write(&key_file, format!("{key}\n"))
+            .map_err(|e| format!("failed to write key file: {e}"))?;
+        db_key = Some(key);
+    }
+    let db_key = db_key.ok_or_else(|| "failed to get db key".to_string())?;
+
+    emit_flow(
+        &app,
+        &wxid_dir,
+        "offline_parsing",
+        if used_existing_key { "使用缓存密钥，正在离线解析…" } else { "正在离线解析…" },
+    );
+
+    // The Windows desktop view represents personal favorites, including an empty list.
+    let extract_for_key = |key: &str| -> Result<Vec<String>, String> {
+        let decrypted = windows_db_decrypt(&emoticon_db, key)?;
+        let mut tmp = NamedTempFile::new()
+            .map_err(|e| format!("failed to create temp file: {e}"))?;
+        tmp.write_all(&decrypted)
+            .map_err(|e| format!("failed to write temp db: {e}"))?;
+        tmp.flush().map_err(|e| format!("failed to flush temp db: {e}"))?;
+        let conn = Connection::open(tmp.path()).map_err(|e| format!("open temp db: {e}"))?;
+        wechat_db::collect_emoticon_urls(&conn, true)
+            .map_err(|e| format!("failed to read favorites: {e}"))
+    };
+
+    append_log(&urls_log, &format!("[info] emoticon_db={}", emoticon_db.display()));
+    let urls = extract_for_key(&db_key)?;
+
+    // 4. Share the key with the manual-favorites flow (windows-db-keys cache).
+    let _ = windows_favorites::store_key_for(&app, &emoticon_db, &db_key);
+
+    emit_flow(&app, &wxid_dir, "writing_files", "正在写入结果文件…");
+    let content = format!("{}\n", urls.join("\n"));
+    std::fs::write(&urls_file, content)
+        .map_err(|e| format!("failed to write urls file: {e}"))?;
+
+    emit_flow(&app, &wxid_dir, "done", "完成");
+    Ok(AutoDumpUrlsResult {
+        wxid: wxid_dir,
+        db_key: String::new(),
+        db_key_file: String::new(),
+        urls_file: urls_file.display().to_string(),
+        log_file: urls_log.display().to_string(),
+        urls,
+    })
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+fn windows_db_decrypt(emoticon_db: &Path, key: &str) -> Result<Vec<u8>, String> {
+    wechat_db::decrypt_db_file_v4(emoticon_db, key).map_err(|e| e.to_string())
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+fn decrypt_emoticon_db_ok(emoticon_db: &Path, key: &str) -> bool {
+    windows_db_decrypt(emoticon_db, key).is_ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -2076,6 +2347,7 @@ fn auto_dump_emoticon_urls_v4_blocking(
     wechat_app_path: Option<String>,
     wxid_dir: String,
     allow_key_dump: bool,
+    _data_root: Option<String>,
 ) -> Result<AutoDumpUrlsResult, String> {
     fn emit_flow(app: &tauri::AppHandle, wxid: &str, stage: &str, message: &str) {
         let _ = app.emit_all(
@@ -2700,6 +2972,10 @@ fn main() {
             extract_fav_urls,
             extract_emoticon_urls_v4,
             build_emoticon_catalog_v4,
+            windows_favorites::list_windows_accounts,
+            windows_favorites::read_windows_favorites,
+            windows_favorites::clear_windows_key,
+            windows_favorites::open_windows_target,
             stickerhub::read_stickerhub_album_cache,
             stickerhub::refresh_stickerhub_album,
             auto_dump_emoticon_urls_v4

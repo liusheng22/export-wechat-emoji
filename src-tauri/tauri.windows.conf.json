@@ -1,0 +1,23 @@
+{
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "beforeBuildCommand": "pnpm build"
+  },
+  "tauri": {
+    "bundle": {
+      "targets": ["nsis"],
+      "resources": [],
+      "windows": {
+        "nsis": {
+          "languages": ["SimpChinese"],
+          "installerIcon": "icons/icon.ico"
+        }
+      }
+    },
+    "allowlist": {
+      "shell": {
+        "scope": []
+      }
+    }
+  }
+}

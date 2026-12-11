@@ -35,6 +35,7 @@ interface EmojiTargetMetaBase {
 
 export interface V4EmojiTargetMeta extends EmojiTargetMetaBase {
   kind: 'v4'
+  identity?: string
   wxidDir: string
   emoticonDbPath: string
 }

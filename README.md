@@ -4,12 +4,12 @@
 
 > 一键导出微信收藏表情包，方便批量导入飞书、企微、钉钉等平台。
 
-> GUI 目前支持 macOS；`wxemoticon` 命令行工具支持 macOS、Linux 和 Windows。
+> 桌面版支持 macOS，Windows x64 桌面版可从源码构建。命令行工具支持 macOS、Linux 和 Windows。
 
 ## 功能概览
 
 - App 一键获取并预览微信收藏表情
-- 默认无需手动输入 db key（App 自动处理）
+- macOS 桌面版支持自动获取数据库密钥，Windows 桌面版支持导入已有密钥
 - 导出支持每 50 张分组或不分组
 - 支持断点续跑（跳过已存在文件）与导出统计
 - 提供可选 CLI：`wxemoticon`
@@ -18,6 +18,23 @@
 > 本地数据引擎 CLI（纯 Rust 单文件）：离线读取/导出聊天记录、联系人、公众号文章
 > 归档，磁盘占用盘点与可回滚清理，内置 MCP 服务器（Claude / Codex 可直接调用）。
 > 表情包之外，聊天记录和磁盘空间的问题它也管。
+
+## Windows 桌面版（x64）
+
+Windows 桌面版支持微信 4.x 个人收藏的预览和分组导出。打开应用后选择账号。使用过自定义保存位置时，可以在「设置 → 微信数据目录」中选择 `xwechat_files` 文件夹。
+
+加密数据库需要为当前账号导入已有的 64 位十六进制密钥。验证成功后，应用在本机保存密钥，可在设置中清除。预览后点击「导出全部」，可以在系统「下载」目录中找到表情图片、链接和使用说明。
+
+发布资产中的 Windows 安装包名为 `wxemoticon-app-windows-x64-setup.exe`。
+
+从源码构建需要 Node.js 22、pnpm、Rust stable、Microsoft C++ Build Tools（含 Windows SDK）和 WebView2。在 Windows 上运行以下命令。
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm tauri build --ci --target x86_64-pc-windows-msvc
+```
+
+安装包位于 `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`。
 
 ## Windows CLI
 
@@ -99,7 +116,7 @@ wxemoticon export --urls-file /tmp/emoticon_urls.txt
 
 缓存与日志默认写入 `~/.local/share/wxemoticon`，图片默认导出到 `~/Downloads`。
 
-## 下载与安装（GUI）
+## 下载与安装（macOS GUI）
 
 1. 打开 GitHub Releases：<https://github.com/liusheng22/export-wechat-emoji/releases>
 2. 按芯片类型下载对应 App 安装包（推荐 `.dmg`）：
@@ -113,7 +130,7 @@ wxemoticon export --urls-file /tmp/emoticon_urls.txt
 如果出现“应用已损坏，无法打开”，可参考：
 - <https://juejin.cn/post/7597271614942134291>
 
-## App 一键导出（推荐）
+## macOS App 一键导出
 
 1. 打开 App
 2. 点击“一键从微信获取并预览”
